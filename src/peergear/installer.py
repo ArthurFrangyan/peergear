@@ -8,6 +8,7 @@ and `/usr/share/keyrings/peergear-archive-keyring.gpg`, and cleanly supports `-n
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import urllib.error
 import urllib.request
@@ -187,8 +188,9 @@ def execute_install_plan(
     runner=None,
     fetch_fn=None,
     keyring_bytes=None,
+    embedded_debs=None,
 ):
-    # type: (Dict[str, object], str, bool, bool, bool, Optional[Callable[[List[str]], Tuple[int, str, str]]], Optional[Callable[[str], bytes]], Optional[bytes]) -> Dict[str, object]
+    # type: (Dict[str, object], str, bool, bool, bool, Optional[Callable[[List[str]], Tuple[int, str, str]]], Optional[Callable[[str], bytes]], Optional[bytes], Optional[Dict[str, Dict[str, object]]]) -> Dict[str, object]
     """Execute an ordered Layer 0 -> Layer 1 -> Layer 2 install plan cleanly."""
     steps = list(plan.get("steps", []))  # type: ignore
     if not steps:
@@ -202,37 +204,62 @@ def execute_install_plan(
     installed = []  # type: List[str]
     warnings = list(plan.get("warnings", []))  # type: ignore
 
-    if mode == "offline":
+    if mode in ("offline", "embedded-offline"):
         missing = list(plan.get("missing_offline_debs", []))  # type: ignore
         if missing:
             return {
                 "ok": False,
-                "error": "Missing offline `.deb` file(s) in '{}': {}".format(offline_dir, ", ".join(missing)),
-                "hint": "Rebuild the USB pack with `peergear usb-pack --from-workspace <dir> --out <usb>` or run `--online`.",
+                "error": "Missing offline `.deb` file(s): {}".format(", ".join(missing)),
+                "hint": "Craft a full offline bundle with `peergear craft --from-workspace <dir>` or run with `--online`.",
                 "actions": actions,
                 "warnings": warnings,
             }
-        for step in steps:
-            deb = str(step["offline_deb"])
-            pkg = str(step["package"])
-            _verify_offline_deb(deb, offline_dir=offline_dir)
-            cmd = ["dpkg", "-i", deb]
-            if dry_run:
-                actions.append("[DRY-RUN] Layer {}: {}".format(step["layer"], " ".join(cmd)))
-                if run_bootstrap and step.get("bootstrap_cmd"):
-                    actions.append("[DRY-RUN] Bootstrap {}: {}".format(pkg, " ".join(step["bootstrap_cmd"])))
+        temp_extract_dir = ""
+        extracted_map = {}  # type: Dict[str, str]
+        try:
+            if mode == "embedded-offline" and not dry_run:
+                from .craft import extract_embedded_debs_to_dir
+
+                temp_extract_dir, extracted_map = extract_embedded_debs_to_dir(embedded_debs or {})
+
+            for step in steps:
+                pkg = str(step["package"])
+                if mode == "embedded-offline":
+                    fname = str(step.get("embedded_filename") or (pkg + ".deb"))
+                    if dry_run:
+                        actions.append("[DRY-RUN] Layer {}: dpkg -i <embedded>/{}".format(step["layer"], fname))
+                        if run_bootstrap and step.get("bootstrap_cmd"):
+                            actions.append("[DRY-RUN] Bootstrap {}: {}".format(pkg, " ".join(step["bootstrap_cmd"])))
+                        installed.append(pkg)
+                        continue
+                    deb = extracted_map.get(pkg, "")
+                    if not deb:
+                        return {"ok": False, "error": "Missing embedded `.deb` for `{}`.".format(pkg), "actions": actions, "installed": installed, "warnings": warnings}
+                else:
+                    deb = str(step["offline_deb"])
+                    _verify_offline_deb(deb, offline_dir=offline_dir)
+                    if dry_run:
+                        actions.append("[DRY-RUN] Layer {}: dpkg -i {}".format(step["layer"], deb))
+                        if run_bootstrap and step.get("bootstrap_cmd"):
+                            actions.append("[DRY-RUN] Bootstrap {}: {}".format(pkg, " ".join(step["bootstrap_cmd"])))
+                        installed.append(pkg)
+                        continue
+
+                cmd = ["dpkg", "-i", deb]
+                rc, out, err = run_fn(cmd)
+                if rc != 0:
+                    return {"ok": False, "error": "Failed installing {} (`dpkg -i`): {}".format(pkg, (err or out).strip()), "actions": actions, "installed": installed, "warnings": warnings}
+                src_label = "embedded 1-file bundle" if mode == "embedded-offline" else os.path.basename(deb)
+                actions.append("Installed {} (Layer {}) from {}".format(pkg, step["layer"], src_label))
                 installed.append(pkg)
-                continue
-            rc, out, err = run_fn(cmd)
-            if rc != 0:
-                return {"ok": False, "error": "Failed installing {} (`dpkg -i`): {}".format(pkg, (err or out).strip()), "actions": actions, "installed": installed, "warnings": warnings}
-            actions.append("Installed {} (Layer {}) from {}".format(pkg, step["layer"], os.path.basename(deb)))
-            installed.append(pkg)
-            if run_bootstrap and step.get("bootstrap_cmd"):
-                bcmd = list(step["bootstrap_cmd"])
-                brc, bout, berr = run_fn(bcmd)
-                actions.append("Bootstrap `{}` -> {}".format(" ".join(bcmd), "OK" if brc == 0 else "WARN ({})".format((berr or bout).strip()[:120])))
-        return {"ok": True, "dry_run": dry_run, "mode": "offline", "installed": installed, "actions": actions, "warnings": warnings}
+                if run_bootstrap and step.get("bootstrap_cmd"):
+                    bcmd = list(step["bootstrap_cmd"])
+                    brc, bout, berr = run_fn(bcmd)
+                    actions.append("Bootstrap `{}` -> {}".format(" ".join(bcmd), "OK" if brc == 0 else "WARN ({})".format((berr or bout).strip()[:120])))
+        finally:
+            if temp_extract_dir and os.path.isdir(temp_extract_dir):
+                shutil.rmtree(temp_extract_dir, ignore_errors=True)
+        return {"ok": True, "dry_run": dry_run, "mode": mode, "installed": installed, "actions": actions, "warnings": warnings}
 
     # Online HTTPS APT Repo mode
     repo_state = inspect_apt_repo(root_dir=root_dir)

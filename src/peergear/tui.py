@@ -133,7 +133,7 @@ _peergear_complete() {
     local cur cmds
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
-    cmds="list plan install remove repo usb-pack doctor gui install-cli uninstall help completion"
+    cmds="list plan install remove craft inspect repo usb-pack doctor gui install-cli uninstall help completion"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${cmds} --help --version --no-color --json" -- "${cur}") )
@@ -148,6 +148,12 @@ _peergear_complete() {
             ;;
         remove)
             COMPREPLY=( $(compgen -W "--apps --all --dry-run --yes --json" -- "${cur}") )
+            ;;
+        craft)
+            COMPREPLY=( $(compgen -W "--out --armath --preset default armath client-pi host-pc router-helper all --apps --skip --from-workspace --deb --offline-dir --pack --default-lang en ru hy --bootstrap --repo-url --label --selected-debs-only --force --json" -- "${cur}") )
+            ;;
+        inspect)
+            COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
             ;;
         repo)
             COMPREPLY=( $(compgen -W "status add remove build --from-workspace --deb --out --repo-url --gpg-key --allow-unsigned --dry-run --json" -- "${cur}") )

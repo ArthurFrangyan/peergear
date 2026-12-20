@@ -32,7 +32,16 @@ Zero-dependency Linux **unified suite installer**, **offline USB pack builder**,
 sudo ./peergear install --armath --offline-dir /media/usb/peergear-usb
 sudo ./peergear install --armath --online
 
-# Build a ready-to-copy Offline USB Pack from sibling app dist/ folders
+# Build a single self-contained 1-file offline installer (~630 KB with all 6 .deb packages inside!)
+./peergear craft --armath --from-workspace .. --out ./Armath-PeerGear-v0.2.0.desktop
+
+# Craft a customized 1-file installer (honestly labeled "Based on Armath Lab (changed: -routermate)")
+./peergear craft --armath --skip routermate --default-lang hy --from-workspace .. --out ./usb-custom/
+
+# Inspect any 1-file installer before running it (shows baked preset diff + embedded .deb SHA-256s)
+./peergear inspect ./Armath-PeerGear-v0.2.0.desktop
+
+# Build a folder-based Offline USB Pack (for huge external .deb files)
 ./peergear usb-pack --from-workspace .. --out /tmp/peergear-usb
 
 # Build a GitHub Pages HTTPS APT repository (optionally GPG-signed!)
@@ -48,10 +57,10 @@ sudo ./peergear install --armath --online
 python3 -B scripts/build.py
 ```
 
-Outputs under `dist/v0.1.0/`:
-- `peergear_0.1.0_all.deb` — Native Debian/Ubuntu/Pi package (zero trust prompts).
-- `PeerGear-v0.1.0.desktop` — Portable trilingual (`EN`/`RU`/`HY`) double-click GUI.
-- `peergear-v0.1.0.sh` — Single-file English `git`-style CLI for SSH & automation.
+Outputs under `dist/v0.2.0/`:
+- `peergear_0.2.0_all.deb` — Native Debian/Ubuntu/Pi package (zero trust prompts).
+- `PeerGear-v0.2.0.desktop` — Portable trilingual (`EN`/`RU`/`HY`) double-click GUI.
+- `peergear-v0.2.0.sh` — Single-file English `git`-style CLI for SSH & automation.
 
 ## License
 

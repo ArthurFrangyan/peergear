@@ -1,8 +1,8 @@
-"""PeerGear — Unified Linux suite installer, offline USB pack builder & GitHub Pages APT repo generator."""
+"""PeerGear — Unified Linux suite installer, 1-file offline bundle crafter & GitHub Pages APT repo builder."""
 
 import os
 
-_DEFAULT_VERSION = "0.1.0"
+_DEFAULT_VERSION = "0.2.0"
 
 
 def _read_version():
@@ -26,3 +26,6 @@ __version__ = _read_version()
 __build__ = str(globals().get("__bundle_build__", __version__))
 BUNDLE_PATH = globals().get("__bundle_path__")
 BUNDLE_CLI_BYTES = globals().get("__bundle_cli_bytes__")
+BUNDLE_FILES = globals().get("__bundle_files__") or {}
+BUNDLE_BAKED = globals().get("__bundle_baked__") or {}
+BUNDLE_EMBEDDED_DEBS = globals().get("__bundle_embedded_debs__") or {}

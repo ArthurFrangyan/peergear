@@ -18,7 +18,7 @@ import subprocess
 import sys
 from typing import Dict, List, Optional, Tuple
 
-from . import BUNDLE_PATH, __version__
+from . import BUNDLE_BAKED, BUNDLE_EMBEDDED_DEBS, BUNDLE_PATH, __version__
 from .apt_repo import build_apt_repo, build_usb_pack
 from .catalog import (
     DEFAULT_REPO_URL,
@@ -28,6 +28,7 @@ from .catalog import (
     load_catalog,
     plan_selection,
 )
+from .craft import craft_custom_bundle, inspect_bundle_file
 from .installer import (
     add_apt_repo,
     execute_install_plan,
@@ -52,6 +53,8 @@ SUBCOMMANDS = (
     "plan",
     "install",
     "remove",
+    "craft",
+    "inspect",
     "repo",
     "usb-pack",
     "doctor",
@@ -65,12 +68,14 @@ SUBCOMMANDS = (
 COMMAND_SUMMARIES = {
     "list": "Show all 3 layers of tools, installed status, and built-in/custom presets",
     "plan": "Preview exact Layer 0 -> 1 -> 2 install plan & warnings (zero changes)",
-    "install": "Install checked tools offline from USB or online via HTTPS APT repo (needs sudo)",
+    "install": "Install checked tools offline (1-file embedded / USB) or online via HTTPS APT (needs sudo)",
     "remove": "Uninstall selected suite tools cleanly (needs sudo)",
+    "craft": "Build a NEW self-contained 1-file `.sh`/`.desktop` installer with baked defaults & `.deb`s",
+    "inspect": "Inspect embedded `.deb` packages, baked defaults & provenance diff of a 1-file installer",
     "repo": "Manage local HTTPS APT repo (`status`/`add`/`remove`) or build GitHub Pages repo (`build`)",
-    "usb-pack": "Build a ready-to-copy Offline USB Pack folder with all `.deb` files + manifest",
-    "doctor": "Inspect installed tools, APT source, USB pack & generate sanitized report (`--report`)",
-    "gui": "Open the trilingual (EN/RU/HY) desktop installer with checkboxes & presets",
+    "usb-pack": "Build a folder-based Offline USB Pack with `.deb` files + manifest",
+    "doctor": "Inspect installed tools, embedded `.deb`s, APT source & generate sanitized report (`--report`)",
+    "gui": "Open the trilingual (EN/RU/HY) desktop installer with checkboxes, presets & reset",
     "install-cli": "Install single-file `peergear` command + menu icon + Bash completion (needs sudo)",
     "uninstall": "Remove installed `/usr/local/bin/peergear` CLI/menu/completion files (needs sudo)",
     "help": "Show usage help (`help <command>`)",
@@ -113,7 +118,9 @@ def _default_pack_search_dirs(offline_dir=""):
 def run_doctor(root_dir="/", offline_dir="", pack_path=""):
     # type: (str, str, str) -> Dict[str, object]
     eff_off = auto_detect_offline_dir(explicit=offline_dir, online=False)
-    catalog = load_catalog(pack_path=pack_path, search_dirs=_default_pack_search_dirs(eff_off))
+    baked_pack = BUNDLE_BAKED.get("pack") if isinstance(BUNDLE_BAKED, dict) else None
+    baked_repo = str(BUNDLE_BAKED.get("repo_url", "")) if isinstance(BUNDLE_BAKED, dict) else ""
+    catalog = load_catalog(pack_path=pack_path, search_dirs=_default_pack_search_dirs(eff_off), repo_url=baked_repo, baked_pack=baked_pack)
     installed = inspect_installed_apps(catalog, root_dir=root_dir)
     repo = inspect_apt_repo(root_dir=root_dir)
 
@@ -134,12 +141,14 @@ def run_doctor(root_dir="/", offline_dir="", pack_path=""):
         }
     )
 
-    if eff_off:
+    if BUNDLE_EMBEDDED_DEBS:
+        checks.append({"name": "embedded_bundle", "status": "OK", "detail": "Self-contained 1-file bundle embeds {} offline `.deb` package(s).".format(len(BUNDLE_EMBEDDED_DEBS))})
+    elif eff_off:
         checks.append({"name": "offline_usb_pack", "status": "OK", "detail": "Offline USB packages detected at {}".format(eff_off)})
     elif repo["configured"]:
         checks.append({"name": "apt_repository", "status": "OK", "detail": "HTTPS APT repository configured: {}".format(repo["source_line"])})
     else:
-        checks.append({"name": "delivery_source", "status": "WARN", "detail": "Neither an Offline USB Pack (`./packages/*.deb`) nor the HTTPS APT repo is configured yet."})
+        checks.append({"name": "delivery_source", "status": "WARN", "detail": "Neither embedded `.deb`s, an Offline USB folder, nor the HTTPS APT repo is configured yet."})
 
     return {
         "ok": all(c["status"] != "FAIL" for c in checks),
@@ -147,6 +156,8 @@ def run_doctor(root_dir="/", offline_dir="", pack_path=""):
         "pack_path": str(catalog.get("pack_path", "")),
         "repo_url": str(catalog.get("repo_url", DEFAULT_REPO_URL)),
         "offline_dir": eff_off,
+        "embedded_deb_count": len(BUNDLE_EMBEDDED_DEBS),
+        "crafted": bool(BUNDLE_BAKED.get("crafted")) if isinstance(BUNDLE_BAKED, dict) else False,
         "apt_repo": repo,
         "installed": installed,
         "checks": checks,
@@ -258,6 +269,11 @@ def _print_cmd_help(console, cmd):
             "peergear install --armath --dry-run",
         ],
         "remove": ["sudo peergear remove --apps sharewifi routermate", "peergear remove --all --dry-run"],
+        "craft": [
+            "peergear craft --armath --from-workspace .. --out ./Armath-PeerGear.desktop",
+            "peergear craft --armath --skip routermate --default-lang hy --from-workspace .. --out ./usb-custom/",
+        ],
+        "inspect": ["peergear inspect", "peergear inspect ./Armath-PeerGear.desktop --json"],
         "repo": [
             "peergear repo status",
             "sudo peergear repo add",
@@ -370,8 +386,10 @@ def _dispatch(rest, console, g, raw_argv):
         p.add_argument("--offline-dir", default="")
         ns, _ = p.parse_known_args(args)
         eff_off = auto_detect_offline_dir(explicit=ns.offline_dir)
+        baked_pack = BUNDLE_BAKED.get("pack") if isinstance(BUNDLE_BAKED, dict) else None
+        baked_repo = str(BUNDLE_BAKED.get("repo_url", "")) if isinstance(BUNDLE_BAKED, dict) else ""
         try:
-            catalog = load_catalog(pack_path=ns.pack, search_dirs=_default_pack_search_dirs(eff_off))
+            catalog = load_catalog(pack_path=ns.pack, search_dirs=_default_pack_search_dirs(eff_off), repo_url=baked_repo, baked_pack=baked_pack)
         except ValueError as exc:
             console.error_card("Could not load catalog/pack.", str(exc), "Verify your `pack.json` syntax.")
             return EXIT_USAGE
@@ -421,8 +439,10 @@ def _dispatch(rest, console, g, raw_argv):
         ns, _ = p.parse_known_args(args)
 
         eff_off = auto_detect_offline_dir(explicit=ns.offline_dir, online=bool(ns.online))
+        baked_pack = BUNDLE_BAKED.get("pack") if isinstance(BUNDLE_BAKED, dict) else None
+        eff_repo = ns.repo_url or (str(BUNDLE_BAKED.get("repo_url", "")) if isinstance(BUNDLE_BAKED, dict) else "")
         try:
-            catalog = load_catalog(pack_path=ns.pack, search_dirs=_default_pack_search_dirs(eff_off), repo_url=ns.repo_url)
+            catalog = load_catalog(pack_path=ns.pack, search_dirs=_default_pack_search_dirs(eff_off), repo_url=eff_repo, baked_pack=baked_pack)
             plan = plan_selection(
                 catalog,
                 preset=ns.preset,
@@ -431,6 +451,9 @@ def _dispatch(rest, console, g, raw_argv):
                 armath=bool(ns.armath),
                 root_dir=root_dir,
                 offline_dir=eff_off,
+                baked=BUNDLE_BAKED,
+                embedded_debs=BUNDLE_EMBEDDED_DEBS,
+                force_online=bool(ns.online),
             )
         except ValueError as exc:
             console.error_card("Invalid selection.", str(exc), "Run `peergear list` to inspect valid tools and presets.")
@@ -440,15 +463,21 @@ def _dispatch(rest, console, g, raw_argv):
             if json_mode:
                 console.out(json.dumps(plan, indent=2, sort_keys=True))
                 return EXIT_OK
+            prov = plan.get("provenance", {})  # type: ignore
             console.header(
-                "PeerGear Install Plan (Preset: {})".format(plan["preset"]),
+                "PeerGear Install Plan — {}".format(prov.get("summary") or plan["preset"]),
                 "Mode: {} | Tools: {}".format(plan["mode"], len(plan["steps"])),  # type: ignore
             )
             for w in plan["warnings"]:  # type: ignore
                 console.warn(str(w))
             rows = []
             for idx, s in enumerate(plan["steps"], 1):  # type: ignore
-                src = os.path.basename(str(s["offline_deb"])) if s["offline_deb"] else ("MISSING" if plan["mode"] == "offline" else "HTTPS APT")
+                if s.get("embedded_deb"):
+                    src = "embedded ({})".format(s.get("embedded_filename") or s["package"])
+                elif s.get("offline_deb"):
+                    src = os.path.basename(str(s["offline_deb"]))
+                else:
+                    src = "MISSING" if plan["mode"] in ("offline", "embedded-offline") else "HTTPS APT"
                 rows.append([str(idx), "L{}".format(s["layer"]), str(s["id"]), "installed" if s["already_installed"] else "install", src])
             console.table(["#", "Layer", "Tool", "Action", "Source"], rows)
             return EXIT_OK
@@ -458,7 +487,11 @@ def _dispatch(rest, console, g, raw_argv):
         if perm is not None:
             return perm
 
+        eff_bootstrap = bool(ns.bootstrap) or (bool(BUNDLE_BAKED.get("default_bootstrap")) if isinstance(BUNDLE_BAKED, dict) else False)
         if not json_mode:
+            prov = plan.get("provenance", {})  # type: ignore
+            if prov.get("is_customized"):
+                console.info("Selection: {}".format(prov.get("summary")))
             for w in plan["warnings"]:  # type: ignore
                 console.warn(str(w))
             if not dry_run and not assume_yes and console.stdout_tty:
@@ -471,8 +504,9 @@ def _dispatch(rest, console, g, raw_argv):
                 plan,
                 root_dir=root_dir,
                 dry_run=dry_run,
-                run_bootstrap=bool(ns.bootstrap),
+                run_bootstrap=eff_bootstrap,
                 allow_unsigned=bool(ns.allow_unsigned),
+                embedded_debs=BUNDLE_EMBEDDED_DEBS,
             )
         except RuntimeError as exc:
             if json_mode:
@@ -513,6 +547,92 @@ def _dispatch(rest, console, g, raw_argv):
             return EXIT_ERROR
         for act in res.get("actions", []):  # type: ignore
             console.ok(str(act))
+        return EXIT_OK
+
+    if cmd == "craft":
+        p = argparse.ArgumentParser(prog="peergear craft", add_help=False)
+        p.add_argument("--out", required=True)
+        p.add_argument("--armath", action="store_true")
+        p.add_argument("--preset", default="")
+        p.add_argument("--apps", action="append", default=[])
+        p.add_argument("--skip", action="append", default=[])
+        p.add_argument("--from-workspace", default="")
+        p.add_argument("--deb", action="append", default=[])
+        p.add_argument("--offline-dir", default="")
+        p.add_argument("--pack", default="")
+        p.add_argument("--default-lang", choices=["en", "ru", "hy", ""], default="")
+        p.add_argument("--bootstrap", action="store_true")
+        p.add_argument("--repo-url", default="")
+        p.add_argument("--label", default="")
+        p.add_argument("--selected-debs-only", action="store_true")
+        p.add_argument("--force", action="store_true")
+        try:
+            ns = p.parse_args(args)
+        except SystemExit:
+            console.error_card("Missing `--out` destination.", "Provide `--out <file.desktop|file.sh|dir>`.", "Run `peergear help craft`.")
+            return EXIT_USAGE
+        try:
+            res = craft_custom_bundle(
+                out_path=ns.out,
+                base_preset=ns.preset or ("armath" if ns.armath else "default"),
+                apps=_parse_csv_or_multi(ns.apps) or None,
+                skip=_parse_csv_or_multi(ns.skip) or None,
+                armath=bool(ns.armath),
+                workspace_dir=ns.from_workspace,
+                deb_paths=ns.deb,
+                offline_dir=ns.offline_dir,
+                pack_path=ns.pack,
+                default_lang=ns.default_lang,
+                default_bootstrap=bool(ns.bootstrap),
+                repo_url=ns.repo_url,
+                label=ns.label,
+                selected_debs_only=bool(ns.selected_debs_only),
+                force=bool(ns.force),
+            )
+        except (ValueError, RuntimeError) as exc:
+            if json_mode:
+                console.out(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                console.error_card("Could not craft custom installer.", str(exc), "Verify `--out`, `--from-workspace`, or pass `--force` to replace an existing file.")
+            return EXIT_ERROR
+        if json_mode:
+            console.out(json.dumps(res, indent=2, sort_keys=True))
+            return EXIT_OK
+        prov = res["provenance"]  # type: ignore
+        console.header("Crafted Self-Contained 1-File Installer", str(prov["summary"]))
+        for f in res["files"]:  # type: ignore
+            console.ok("Created {} ({} bytes) -> {}".format(f["kind"], f["size"], f["path"]))
+        console.info("Embedded offline `.deb` packages: {} ({})".format(res["embedded_deb_count"], ", ".join(res["embedded_packages"]) or "none"))  # type: ignore
+        return EXIT_OK
+
+    if cmd == "inspect":
+        target = args[0] if (args and not args[0].startswith("-")) else None
+        try:
+            info = inspect_bundle_file(target)
+        except (ValueError, RuntimeError) as exc:
+            if json_mode:
+                console.out(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                console.error_card("Could not inspect bundle.", str(exc), "Pass a valid PeerGear `.sh` or `.desktop` file.")
+            return EXIT_ERROR
+        if json_mode:
+            console.out(json.dumps(info, indent=2, sort_keys=True))
+            return EXIT_OK
+        console.header("PeerGear Bundle Inspector", "{} ({}, v{})".format(info["origin"], info["kind"], info["version"]))
+        console.out("  Crafted Custom : {}".format("yes" if info["crafted"] else "no (standard release)"))
+        prov = info.get("provenance")  # type: ignore
+        if prov:
+            console.out("  Selection      : {}".format(prov["summary"]))
+        baked = info.get("baked") or {}  # type: ignore
+        if baked.get("default_lang"):
+            console.out("  Default Lang   : {}".format(baked["default_lang"]))
+        if baked.get("pack"):
+            console.out("  Embedded Pack  : {}".format(baked["pack"].get("pack_name") or "(custom pack.json)"))
+        edebs = info.get("embedded_debs", [])  # type: ignore
+        console.out("  Embedded .debs : {}".format(len(edebs)))
+        if edebs:
+            rows = [[str(d["package"]), str(d["version"]), str(d["architecture"]), "{} B".format(d["size"]), str(d["filename"])] for d in edebs]
+            console.table(["Package", "Version", "Arch", "Size", "File"], rows)
         return EXIT_OK
 
     if cmd == "repo":

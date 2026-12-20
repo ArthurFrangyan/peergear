@@ -3,9 +3,12 @@
 Features:
 - Live `EN | RU | HY` switcher.
 - 1-click presets (including **Armath Lab**, Recommended, Student Pi, Host PC, All Tools).
+- Calm provenance banner (`Based on Armath Lab (changed: ...)` / `changed for this install`) +
+  1-click **Reset to Original Defaults** button.
 - 3-layer grouped checkboxes (Layer 0 pre-checked with live honest warning when unchecked;
-  Layer 1 Local Network — Wi-Fi & Ethernet; Layer 2 Optional Tools + any `pack.json` extras).
-- Auto-detects Offline USB Pack vs. Online HTTPS APT Repo.
+  Layer 1 Local Network — Wi-Fi & Ethernet; Layer 2 Optional Tools + any embedded/external `pack.json` extras).
+- Auto-detects 1-file Embedded Offline Mode, Offline USB folder, or Online HTTPS APT Repo.
+- Tucked cleanly inside **More Options**: `Save as Custom 1-File Installer...` (always saves a NEW file).
 - `[ Check Again ]` and `"Something didn't work?"` privacy-sanitized report drawer.
 """
 
@@ -18,9 +21,10 @@ import tempfile
 import threading
 from typing import Dict, List, Optional, Tuple
 
-from . import BUNDLE_CLI_BYTES, BUNDLE_PATH, __version__
-from .catalog import inspect_installed_apps, load_catalog
+from . import BUNDLE_BAKED, BUNDLE_CLI_BYTES, BUNDLE_EMBEDDED_DEBS, BUNDLE_PATH, __version__
+from .catalog import BUILTIN_PRESETS, compute_preset_diff, inspect_installed_apps, load_catalog
 from .cli import auto_detect_offline_dir, run_doctor
+from .craft import craft_custom_bundle
 from .i18n import LANG_BUTTON_LABELS, SUPPORTED_LANGS, load_saved_lang, normalize_lang, save_lang, tr
 from .report import build_diagnostic_report, save_diagnostic_report
 from .selfinstall import inspect_installed
@@ -53,7 +57,7 @@ class PeerGearController(object):
 
     def cli_executable(self):
         # type: () -> List[str]
-        if BUNDLE_PATH and os.path.isfile(str(BUNDLE_PATH)):
+        if BUNDLE_PATH and os.path.isfile(str(BUNDLE_PATH)) and not str(BUNDLE_PATH).endswith(".desktop"):
             return [sys.executable, "-B", str(BUNDLE_PATH)]
         if BUNDLE_CLI_BYTES:
             if not self._temp_cli or not os.path.isfile(self._temp_cli):
@@ -100,12 +104,20 @@ class PeerGearController(object):
         # type: () -> Dict[str, object]
         eff_off = auto_detect_offline_dir(explicit=self.explicit_offline_dir, online=False)
         search = [d for d in (eff_off, os.path.dirname(os.path.abspath(str(BUNDLE_PATH))) if BUNDLE_PATH else "", os.getcwd()) if d]
-        catalog = load_catalog(pack_path=self.pack_path, search_dirs=search)
+        baked = dict(BUNDLE_BAKED) if isinstance(BUNDLE_BAKED, dict) else {}
+        catalog = load_catalog(
+            pack_path=self.pack_path,
+            search_dirs=search,
+            repo_url=str(baked.get("repo_url", "")),
+            baked_pack=baked.get("pack") if isinstance(baked.get("pack"), dict) else None,
+        )
         installed = inspect_installed_apps(catalog, root_dir=self.root_dir)
         inst_self = inspect_installed("peergear", root_dir=self.root_dir)
         return {
             "catalog": catalog,
             "installed": installed,
+            "baked": baked,
+            "embedded_deb_count": len(BUNDLE_EMBEDDED_DEBS) if isinstance(BUNDLE_EMBEDDED_DEBS, dict) else 0,
             "offline_dir": eff_off,
             "repo_url": str(catalog.get("repo_url", "")),
             "layout": str(inst_self.get("layout", "none")),
@@ -113,6 +125,19 @@ class PeerGearController(object):
             "bundled_version": __version__,
             "has_bundle": bool(BUNDLE_PATH or BUNDLE_CLI_BYTES),
         }
+
+    def save_custom_installer(self, out_path, base_preset, selected_ids, lang, offline_dir=""):
+        # type: (str, str, List[str], str, str) -> Dict[str, object]
+        return craft_custom_bundle(
+            out_path=out_path,
+            base_preset=base_preset,
+            apps=selected_ids,
+            offline_dir=offline_dir,
+            pack_path=self.pack_path,
+            default_lang=lang,
+            include_existing_embedded=True,
+            force=False,
+        )
 
     def get_recovery_bundle(self, user_note=""):
         # type: (str) -> Tuple[Dict[str, object], str, str]
@@ -153,6 +178,54 @@ def _layer0_warning_text(lang, selected_ids, installed_map):
     return tr(lang, "warn_layer0_unchecked", tools=", ".join(missing))
 
 
+def _preset_display_label(lang, preset_id, catalog):
+    # type: (str, str, Dict[str, object]) -> str
+    key_map = {
+        "default": "preset_default",
+        "armath": "preset_armath",
+        "client-pi": "preset_client_pi",
+        "host-pc": "preset_host_pc",
+        "all": "preset_all",
+    }
+    if preset_id in key_map:
+        return tr(lang, key_map[preset_id])
+    presets = catalog.get("presets", {})  # type: ignore
+    return str(presets.get(preset_id, {}).get("label", preset_id))
+
+
+def _format_selection_badge(lang, catalog, base_preset, selected_ids, baked):
+    # type: (str, Dict[str, object], str, List[str], Dict[str, object]) -> Tuple[str, bool, str]
+    diff = compute_preset_diff(catalog, base_preset, selected_ids)
+    plabel = _preset_display_label(lang, base_preset, catalog)
+    if not diff["is_customized"]:
+        return tr(lang, "selection_standard", preset=plabel), False, plabel
+    diff_parts = ["+" + a for a in diff["added"]] + ["-" + r for r in diff["removed"]]  # type: ignore
+    diff_str = ", ".join(diff_parts)
+    is_baked_match = (
+        bool(baked.get("crafted"))
+        and str(baked.get("base_preset", "")) == base_preset
+        and set(baked.get("selected_apps", [])) == set(selected_ids)  # type: ignore
+    )
+    key = "selection_baked_custom" if is_baked_match else "selection_temp_custom"
+    return tr(lang, key, preset=plabel, diff=diff_str), True, plabel
+
+
+def _original_preset_apps(catalog, base_preset):
+    # type: (Dict[str, object], str) -> List[str]
+    if base_preset in BUILTIN_PRESETS:
+        return list(BUILTIN_PRESETS[base_preset]["apps"])
+    return list(catalog.get("presets", {}).get(base_preset, {}).get("apps", []))  # type: ignore
+
+
+def _source_banner_text(lang, st):
+    # type: (str, Dict[str, object]) -> str
+    if st.get("offline_dir"):
+        return tr(lang, "source_offline", path=st["offline_dir"])
+    if int(st.get("embedded_deb_count", 0)) > 0:  # type: ignore
+        return tr(lang, "source_embedded", count=st["embedded_deb_count"])
+    return tr(lang, "source_online", url=st["repo_url"])
+
+
 def _run_gtk(controller, initial_lang):
     # type: (PeerGearController, str) -> int
     import gi
@@ -163,12 +236,15 @@ def _run_gtk(controller, initial_lang):
     class AppWindow(Gtk.Window):
         def __init__(self):
             Gtk.Window.__init__(self, title=tr(initial_lang, "app_title"))
-            self.set_default_size(700, 680)
+            self.set_default_size(720, 700)
             self.set_border_width(14)
             self.set_position(Gtk.WindowPosition.CENTER)
             self.lang = normalize_lang(initial_lang)
             self.busy = False
             self.state = controller.get_state()
+            baked = self.state["baked"]  # type: ignore
+            self.active_base_preset = str(baked.get("base_preset") or "default") if baked.get("crafted") else "default"
+            initial_sel = set(baked.get("selected_apps", [])) if (baked.get("crafted") and baked.get("selected_apps")) else None
             self.lang_buttons = {}  # type: Dict[str, Gtk.ToggleButton]
             self.app_checks = {}  # type: Dict[str, Gtk.CheckButton]
             self.layer_frames = {}  # type: Dict[int, Gtk.Frame]
@@ -203,20 +279,25 @@ def _run_gtk(controller, initial_lang):
             root_box.pack_start(self.lbl_source, False, False, 0)
 
             self.preset_frame = Gtk.Frame()
+            pwrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            pwrap.set_border_width(8)
             pbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            pbox.set_border_width(8)
-            for pid, key in (
-                ("default", "preset_default"),
-                ("armath", "preset_armath"),
-                ("client-pi", "preset_client_pi"),
-                ("host-pc", "preset_host_pc"),
-                ("all", "preset_all"),
-            ):
+            for pid in ("default", "armath", "client-pi", "host-pc", "all"):
                 b = Gtk.Button()
                 b.connect("clicked", self._on_preset, pid)
                 pbox.pack_start(b, True, True, 0)
                 self.preset_buttons[pid] = b
-            self.preset_frame.add(pbox)
+            pwrap.pack_start(pbox, False, False, 0)
+
+            srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.lbl_provenance = Gtk.Label(xalign=0)
+            self.lbl_provenance.set_line_wrap(True)
+            self.btn_reset_orig = Gtk.Button()
+            self.btn_reset_orig.connect("clicked", self._on_reset_original)
+            srow.pack_start(self.lbl_provenance, True, True, 0)
+            srow.pack_end(self.btn_reset_orig, False, False, 0)
+            pwrap.pack_start(srow, False, False, 0)
+            self.preset_frame.add(pwrap)
             root_box.pack_start(self.preset_frame, False, False, 0)
 
             catalog = self.state["catalog"]  # type: ignore
@@ -230,7 +311,8 @@ def _run_gtk(controller, initial_lang):
                 for app in layer_apps:
                     aid = str(app["id"])
                     cb = Gtk.CheckButton()
-                    cb.set_active(bool(app["default_selected"]))
+                    checked = (aid in initial_sel) if initial_sel is not None else bool(app["default_selected"])
+                    cb.set_active(checked)
                     cb.set_tooltip_text(str(app["summary"]))
                     cb.connect("toggled", lambda _b: self._update_selection_ui())
                     vbox.pack_start(cb, False, False, 0)
@@ -263,8 +345,9 @@ def _run_gtk(controller, initial_lang):
 
             self.more_expander = Gtk.Expander()
             self.more_expander.set_expanded(False)
-            mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            mrow.set_margin_top(6)
+            mcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            mcol.set_margin_top(6)
+            mrow1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             self.btn_preview = Gtk.Button()
             self.btn_preview.connect("clicked", self._on_preview_clicked)
             self.btn_add_repo = Gtk.Button()
@@ -274,14 +357,18 @@ def _run_gtk(controller, initial_lang):
             self.btn_install_cli = Gtk.Button()
             self.btn_install_cli.connect("clicked", lambda _b: self._run_bg(lambda: controller.run_cli(["install-cli", "--yes"], privileged=True)))
             for b in (self.btn_preview, self.btn_add_repo, self.btn_remove, self.btn_install_cli):
-                mrow.pack_start(b, True, True, 0)
-            self.more_expander.add(mrow)
+                mrow1.pack_start(b, True, True, 0)
+            self.btn_save_custom = Gtk.Button()
+            self.btn_save_custom.connect("clicked", self._on_save_custom_clicked)
+            mcol.pack_start(mrow1, False, False, 0)
+            mcol.pack_start(self.btn_save_custom, False, False, 0)
+            self.more_expander.add(mcol)
             root_box.pack_start(self.more_expander, False, False, 0)
 
             self.expander = Gtk.Expander()
             self.expander.set_expanded(False)
             sw = Gtk.ScrolledWindow()
-            sw.set_min_content_height(120)
+            sw.set_min_content_height(115)
             self.log_view = Gtk.TextView()
             self.log_view.set_editable(False)
             self.log_view.set_monospace(True)
@@ -310,10 +397,17 @@ def _run_gtk(controller, initial_lang):
             self._refresh_state()
 
         def _on_preset(self, _btn, pid):
+            self.active_base_preset = pid
             presets = self.state["catalog"]["presets"]  # type: ignore
             wanted = set(presets.get(pid, {}).get("apps", []))
             for aid, cb in self.app_checks.items():
                 cb.set_active(aid in wanted)
+            self._update_selection_ui()
+
+        def _on_reset_original(self, _btn):
+            orig = set(_original_preset_apps(self.state["catalog"], self.active_base_preset))  # type: ignore
+            for aid, cb in self.app_checks.items():
+                cb.set_active(aid in orig)
             self._update_selection_ui()
 
         def _apply_language(self):
@@ -332,6 +426,7 @@ def _run_gtk(controller, initial_lang):
             self.btn_preview.set_label(tr(L, "btn_preview_plan"))
             self.btn_add_repo.set_label(tr(L, "btn_add_repo"))
             self.btn_remove.set_label(tr(L, "btn_remove_selected"))
+            self.btn_save_custom.set_label(tr(L, "btn_save_custom"))
             self.expander.set_label(tr(L, "details_title"))
             if not self.busy:
                 self.lbl_feedback.set_text(tr(L, "ready_hint"))
@@ -340,10 +435,7 @@ def _run_gtk(controller, initial_lang):
             L = self.lang
             st = controller.get_state()
             self.state = st
-            if st["offline_dir"]:
-                self.lbl_source.set_text(tr(L, "source_offline", path=st["offline_dir"]))
-            else:
-                self.lbl_source.set_text(tr(L, "source_online", url=st["repo_url"]))
+            self.lbl_source.set_text(_source_banner_text(L, st))
             inst = st["installed"]  # type: ignore
             for app in st["catalog"]["apps"]:  # type: ignore
                 aid = str(app["id"])
@@ -359,6 +451,10 @@ def _run_gtk(controller, initial_lang):
             L = self.lang
             sel = self._selected_ids()
             self.btn_primary.set_label(tr(L, "btn_install_selected", count=len(sel)))
+            badge_txt, show_reset, plabel = _format_selection_badge(L, self.state["catalog"], self.active_base_preset, sel, self.state["baked"])  # type: ignore
+            self.lbl_provenance.set_text(badge_txt)
+            self.btn_reset_orig.set_label(tr(L, "btn_reset_original", preset=plabel))
+            self.btn_reset_orig.set_visible(show_reset)
             w = _layer0_warning_text(L, sel, self.state["installed"])  # type: ignore
             self.lbl_warn.set_markup("<b>{}</b>".format(w) if w else "")
             self.lbl_warn.set_visible(bool(w))
@@ -366,7 +462,7 @@ def _run_gtk(controller, initial_lang):
         def _build_selection_args(self, cmd_name):
             # type: (str) -> List[str]
             sel = self._selected_ids()
-            args = [cmd_name, "--apps", ",".join(sel)]
+            args = [cmd_name, "--preset", self.active_base_preset, "--apps", ",".join(sel)]
             if self.state.get("offline_dir"):
                 args.extend(["--offline-dir", str(self.state["offline_dir"])])
             if controller.pack_path:
@@ -387,6 +483,25 @@ def _run_gtk(controller, initial_lang):
             self.expander.set_expanded(True)
             args = self._build_selection_args("install") + ["--yes"]
             self._run_bg(lambda: controller.run_cli(args, privileged=True))
+
+        def _on_save_custom_clicked(self, _btn):
+            sel = self._selected_ids()
+            if not sel:
+                self.lbl_feedback.set_text(tr(self.lang, "no_selection"))
+                return
+            dlg = Gtk.FileChooserDialog(title=tr(self.lang, "save_custom_title"), parent=self, action=Gtk.FileChooserAction.SAVE)
+            dlg.add_buttons(tr(self.lang, "btn_cancel"), Gtk.ResponseType.CANCEL, tr(self.lang, "btn_yes"), Gtk.ResponseType.OK)
+            dlg.set_current_name("PeerGear-Custom-v{}.desktop".format(__version__))
+            resp = dlg.run()
+            chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else ""
+            dlg.destroy()
+            if not chosen:
+                return
+            try:
+                res = controller.save_custom_installer(chosen, self.active_base_preset, sel, self.lang, offline_dir=str(self.state.get("offline_dir", "")))
+                self.lbl_feedback.set_text(tr(self.lang, "save_custom_ok", count=res["embedded_deb_count"], path=res["files"][0]["path"]))  # type: ignore
+            except Exception as exc:
+                self.lbl_feedback.set_text(tr(self.lang, "save_custom_err", err=str(exc)))
 
         def _on_remove_clicked(self, _btn):
             sel = self._selected_ids()
@@ -475,12 +590,15 @@ def _run_gtk(controller, initial_lang):
 def _run_tk(controller, initial_lang):
     # type: (PeerGearController, str) -> int
     import tkinter as tk
-    from tkinter import messagebox, scrolledtext, ttk
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
 
     root = tk.Tk()
-    root.geometry("720x700")
+    root.geometry("740x730")
     lang_var = tk.StringVar(value=normalize_lang(initial_lang))
     state_holder = [controller.get_state()]
+    baked0 = state_holder[0]["baked"]  # type: ignore
+    active_preset = [str(baked0.get("base_preset") or "default") if baked0.get("crafted") else "default"]
+    initial_sel = set(baked0.get("selected_apps", [])) if (baked0.get("crafted") and baked0.get("selected_apps")) else None
     more_open = [False]
     app_vars = {}  # type: Dict[str, tk.BooleanVar]
     app_cbs = {}  # type: Dict[str, ttk.Checkbutton]
@@ -501,15 +619,23 @@ def _run_tk(controller, initial_lang):
     lcol = ttk.Frame(hdr)
     lcol.pack(side="right")
 
-    lbl_source = ttk.Label(top, wraplength=660)
+    lbl_source = ttk.Label(top, wraplength=680)
     lbl_source.pack(anchor="w", pady=(0, 6))
 
     pframe = ttk.LabelFrame(top, padding=6)
     pframe.pack(fill="x", pady=(0, 6))
+    prow = ttk.Frame(pframe)
+    prow.pack(fill="x")
     for pid in ("default", "armath", "client-pi", "host-pc", "all"):
-        b = ttk.Button(pframe)
+        b = ttk.Button(prow)
         b.pack(side="left", fill="x", expand=True, padx=2)
         preset_btns[pid] = b
+
+    srow = ttk.Frame(pframe)
+    srow.pack(fill="x", pady=(6, 0))
+    lbl_provenance = ttk.Label(srow, wraplength=440)
+    lbl_provenance.pack(side="left", anchor="w")
+    btn_reset_orig = ttk.Button(srow)
 
     for lnum in (0, 1, 2):
         layer_apps = [a for a in state_holder[0]["catalog"]["apps"] if int(a["layer"]) == lnum]  # type: ignore
@@ -520,13 +646,14 @@ def _run_tk(controller, initial_lang):
         layer_frames[lnum] = lf
         for app in layer_apps:
             aid = str(app["id"])
-            v = tk.BooleanVar(value=bool(app["default_selected"]))
+            checked = (aid in initial_sel) if initial_sel is not None else bool(app["default_selected"])
+            v = tk.BooleanVar(value=checked)
             cb = ttk.Checkbutton(lf, variable=v)
             cb.pack(anchor="w", pady=1)
             app_vars[aid] = v
             app_cbs[aid] = cb
 
-    lbl_warn = ttk.Label(top, wraplength=660, foreground="#b45309")
+    lbl_warn = ttk.Label(top, wraplength=680, foreground="#b45309")
     lbl_warn.pack(anchor="w", pady=(0, 4))
 
     btn_primary = tk.Button(top, font=("TkDefaultFont", 10, "bold"), bg="#1976d2", fg="white", pady=8, cursor="hand2")
@@ -534,7 +661,7 @@ def _run_tk(controller, initial_lang):
 
     fbar = ttk.Frame(top)
     fbar.pack(fill="x", pady=(2, 4))
-    lbl_feedback = ttk.Label(fbar, wraplength=340)
+    lbl_feedback = ttk.Label(fbar, wraplength=360)
     lbl_feedback.pack(side="left", fill="x", expand=True)
     btn_help = ttk.Button(fbar)
     btn_help.pack(side="right", padx=(4, 0))
@@ -546,13 +673,17 @@ def _run_tk(controller, initial_lang):
     btn_more = ttk.Button(more_wrap)
     btn_more.pack(anchor="w")
     more_inner = ttk.Frame(more_wrap)
-    btn_preview = ttk.Button(more_inner)
-    btn_add_repo = ttk.Button(more_inner)
-    btn_remove = ttk.Button(more_inner)
-    btn_install_cli = ttk.Button(more_inner)
+    mrow1 = ttk.Frame(more_inner)
+    mrow1.pack(fill="x")
+    btn_preview = ttk.Button(mrow1)
+    btn_add_repo = ttk.Button(mrow1)
+    btn_remove = ttk.Button(mrow1)
+    btn_install_cli = ttk.Button(mrow1)
     btn_preview.pack(side="left", fill="x", expand=True, padx=(0, 4))
     btn_add_repo.pack(side="left", fill="x", expand=True, padx=(0, 4))
     btn_remove.pack(side="right", padx=(4, 0))
+    btn_save_custom = ttk.Button(more_inner)
+    btn_save_custom.pack(fill="x", pady=(4, 0))
 
     log_box = scrolledtext.ScrolledText(top, height=7, state="disabled")
     log_box.pack(fill="both", expand=True, pady=(4, 0))
@@ -564,17 +695,32 @@ def _run_tk(controller, initial_lang):
         L = lang_var.get()
         sel = selected_ids()
         btn_primary.configure(text=tr(L, "btn_install_selected", count=len(sel)))
+        badge_txt, show_reset, plabel = _format_selection_badge(L, state_holder[0]["catalog"], active_preset[0], sel, state_holder[0]["baked"])  # type: ignore
+        lbl_provenance.configure(text=badge_txt)
+        if show_reset:
+            btn_reset_orig.configure(text=tr(L, "btn_reset_original", preset=plabel))
+            btn_reset_orig.pack(side="right")
+        else:
+            btn_reset_orig.pack_forget()
         lbl_warn.configure(text=_layer0_warning_text(L, sel, state_holder[0]["installed"]))  # type: ignore
 
     for cb in app_cbs.values():
         cb.configure(command=update_sel_ui)
 
     def apply_preset(pid):
+        active_preset[0] = pid
         wanted = set(state_holder[0]["catalog"]["presets"].get(pid, {}).get("apps", []))  # type: ignore
         for aid, v in app_vars.items():
             v.set(aid in wanted)
         update_sel_ui()
 
+    def reset_original():
+        orig = set(_original_preset_apps(state_holder[0]["catalog"], active_preset[0]))  # type: ignore
+        for aid, v in app_vars.items():
+            v.set(aid in orig)
+        update_sel_ui()
+
+    btn_reset_orig.configure(command=reset_original)
     for pid, b in preset_btns.items():
         b.configure(command=lambda p=pid: apply_preset(p))
 
@@ -594,13 +740,14 @@ def _run_tk(controller, initial_lang):
         btn_preview.configure(text=tr(L, "btn_preview_plan"))
         btn_add_repo.configure(text=tr(L, "btn_add_repo"))
         btn_remove.configure(text=tr(L, "btn_remove_selected"))
+        btn_save_custom.configure(text=tr(L, "btn_save_custom"))
         lbl_feedback.configure(text=tr(L, "ready_hint"))
 
     def refresh_state():
         L = lang_var.get()
         st = controller.get_state()
         state_holder[0] = st
-        lbl_source.configure(text=tr(L, "source_offline", path=st["offline_dir"]) if st["offline_dir"] else tr(L, "source_online", url=st["repo_url"]))
+        lbl_source.configure(text=_source_banner_text(L, st))
         inst = st["installed"]  # type: ignore
         for app in st["catalog"]["apps"]:  # type: ignore
             aid = str(app["id"])
@@ -640,12 +787,32 @@ def _run_tk(controller, initial_lang):
         threading.Thread(target=worker, daemon=True).start()
 
     def sel_args(cmd_name):
-        args = [cmd_name, "--apps", ",".join(selected_ids())]
+        args = [cmd_name, "--preset", active_preset[0], "--apps", ",".join(selected_ids())]
         if state_holder[0].get("offline_dir"):
             args.extend(["--offline-dir", str(state_holder[0]["offline_dir"])])
         if controller.pack_path:
             args.extend(["--pack", controller.pack_path])
         return args
+
+    def on_save_custom():
+        L = lang_var.get()
+        sel = selected_ids()
+        if not sel:
+            lbl_feedback.configure(text=tr(L, "no_selection"))
+            return
+        chosen = filedialog.asksaveasfilename(
+            title=tr(L, "save_custom_title"),
+            initialfile="PeerGear-Custom-v{}.desktop".format(__version__),
+            defaultextension=".desktop",
+            filetypes=[("Desktop GUI Installer", "*.desktop"), ("Shell CLI Installer", "*.sh")],
+        )
+        if not chosen:
+            return
+        try:
+            res = controller.save_custom_installer(chosen, active_preset[0], sel, L, offline_dir=str(state_holder[0].get("offline_dir", "")))
+            lbl_feedback.configure(text=tr(L, "save_custom_ok", count=res["embedded_deb_count"], path=res["files"][0]["path"]))  # type: ignore
+        except Exception as exc:
+            lbl_feedback.configure(text=tr(L, "save_custom_err", err=str(exc)))
 
     def toggle_more():
         more_open[0] = not more_open[0]
@@ -692,6 +859,7 @@ def _run_tk(controller, initial_lang):
     btn_add_repo.configure(command=lambda: run_bg(lambda: controller.run_cli(["repo", "add"], privileged=True)))
     btn_remove.configure(command=lambda: selected_ids() and messagebox.askyesno(tr(lang_var.get(), "confirm_remove_title"), tr(lang_var.get(), "confirm_remove_msg", tools=", ".join(selected_ids()))) and run_bg(lambda: controller.run_cli(["remove", "--apps", ",".join(selected_ids()), "--yes"], privileged=True)))
     btn_install_cli.configure(command=lambda: run_bg(lambda: controller.run_cli(["install-cli", "--yes"], privileged=True)))
+    btn_save_custom.configure(command=on_save_custom)
     btn_check.configure(command=refresh_state)
     btn_help.configure(command=on_something_wrong)
 
@@ -703,7 +871,8 @@ def _run_tk(controller, initial_lang):
 
 def launch_gui(lang=None, root_dir="/", offline_dir="", pack_path=""):
     # type: (Optional[str], str, str, str) -> int
-    chosen = normalize_lang(lang) if lang else load_saved_lang()
+    baked_lang = str(BUNDLE_BAKED.get("default_lang", "")) if isinstance(BUNDLE_BAKED, dict) else ""
+    chosen = normalize_lang(lang) if lang else (normalize_lang(baked_lang) if baked_lang else load_saved_lang())
     ctrl = PeerGearController(root_dir=root_dir, offline_dir=offline_dir, pack_path=pack_path)
     if os.name == "posix" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         sys.stderr.write("ERROR: No graphical display ($DISPLAY) detected. Use `peergear` in the terminal instead.\n")

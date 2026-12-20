@@ -238,9 +238,66 @@ def load_pack_file(pack_path):
     }
 
 
-def load_catalog(pack_path="", search_dirs=None, repo_url=""):
-    # type: (str, Optional[Sequence[str]], str) -> Dict[str, object]
-    """Return merged app catalog (6 built-in apps + optional drop-in `pack.json`)."""
+def compute_preset_diff(catalog, base_preset, selected_apps):
+    # type: (Dict[str, object], str, Sequence[str]) -> Dict[str, object]
+    """Compute an honest, calm provenance diff comparing `selected_apps` to the untouched original preset."""
+    pid = (base_preset or "default").strip().lower()
+    if pid in BUILTIN_PRESETS:
+        orig_apps = list(BUILTIN_PRESETS[pid]["apps"])
+        base_label = str(BUILTIN_PRESETS[pid]["label"])
+    else:
+        presets = catalog.get("presets", {})  # type: ignore
+        prec = presets.get(pid, {}) if isinstance(presets, dict) else {}
+        orig_apps = list(prec.get("apps", []))
+        base_label = str(prec.get("label", pid or "Custom"))
+
+    sel_list = [str(a).strip().lower() for a in (selected_apps or ()) if str(a).strip()]
+    sel_set = set(sel_list)
+    orig_set = set(orig_apps)
+    added = [a for a in sel_list if a not in orig_set]
+    removed = [a for a in orig_apps if a not in sel_set]
+    is_custom = bool(added or removed)
+
+    if not is_custom:
+        summary = "{} (standard)".format(base_label)
+    else:
+        parts = ["+" + a for a in added] + ["-" + r for r in removed]
+        summary = "Based on {} (changed: {})".format(base_label, ", ".join(parts))
+
+    return {
+        "base_preset": pid,
+        "base_label": base_label,
+        "original_apps": orig_apps,
+        "selected_apps": sel_list,
+        "is_customized": is_custom,
+        "added": added,
+        "removed": removed,
+        "summary": summary,
+    }
+
+
+def _apply_pack_dict(apps_by_id, presets, pdata):
+    # type: (Dict[str, Dict[str, object]], Dict[str, Dict[str, object]], Dict[str, object]) -> None
+    for ea in (pdata.get("extra_apps", []) or []):  # type: ignore
+        if isinstance(ea, dict) and ea.get("id"):
+            rec = dict(ea)
+            rec["from_pack"] = True
+            apps_by_id[str(rec["id"])] = rec
+    raw_presets = pdata.get("presets", {}) or {}
+    if isinstance(raw_presets, dict):
+        for pid, prec in raw_presets.items():
+            if isinstance(prec, dict):
+                presets[str(pid).strip().lower()] = dict(prec, apps=list(prec.get("apps", [])))
+    if "armath-platform" in apps_by_id and "armath-platform" not in presets["armath"]["apps"]:
+        presets["armath"]["apps"].append("armath-platform")
+    presets["all"]["apps"] = [
+        a["id"] for a in sorted(apps_by_id.values(), key=lambda x: (int(x["layer"]), int(x["priority"]), str(x["id"])))
+    ]
+
+
+def load_catalog(pack_path="", search_dirs=None, repo_url="", baked_pack=None):
+    # type: (str, Optional[Sequence[str]], str, Optional[Dict[str, object]]) -> Dict[str, object]
+    """Return merged app catalog (6 built-in apps + optional baked pack + optional external `pack.json`)."""
     apps_by_id = {}  # type: Dict[str, Dict[str, object]]
     for a in BUILTIN_APPS:
         rec = dict(a)
@@ -248,23 +305,22 @@ def load_catalog(pack_path="", search_dirs=None, repo_url=""):
         apps_by_id[str(a["id"])] = rec
 
     presets = {k: dict(v, apps=list(v["apps"])) for k, v in BUILTIN_PRESETS.items()}
-    effective_pack = (pack_path or "").strip() or auto_discover_pack(search_dirs)
     pack_name = ""
     effective_repo = (repo_url or "").strip() or DEFAULT_REPO_URL
 
+    if isinstance(baked_pack, dict) and baked_pack:
+        pack_name = str(baked_pack.get("pack_name", "")).strip() or pack_name
+        if baked_pack.get("repo_url") and not repo_url:
+            effective_repo = str(baked_pack["repo_url"])
+        _apply_pack_dict(apps_by_id, presets, baked_pack)
+
+    effective_pack = (pack_path or "").strip() or auto_discover_pack(search_dirs)
     if effective_pack:
         pdata = load_pack_file(effective_pack)
-        pack_name = str(pdata["pack_name"])
+        pack_name = str(pdata["pack_name"]) or pack_name
         if pdata["repo_url"] and not repo_url:
             effective_repo = str(pdata["repo_url"])
-        for ea in pdata["extra_apps"]:  # type: ignore
-            apps_by_id[str(ea["id"])] = ea
-        for pid, prec in pdata["presets"].items():  # type: ignore
-            presets[pid] = prec
-        # Automatically add `armath-platform` into the built-in `armath` preset if provided by pack!
-        if "armath-platform" in apps_by_id and "armath-platform" not in presets["armath"]["apps"]:
-            presets["armath"]["apps"].append("armath-platform")
-        presets["all"]["apps"] = [a["id"] for a in sorted(apps_by_id.values(), key=lambda x: (int(x["layer"]), int(x["priority"]), str(x["id"])))]
+        _apply_pack_dict(apps_by_id, presets, pdata)
 
     ordered_apps = sorted(apps_by_id.values(), key=lambda x: (int(x["layer"]), int(x["priority"]), str(x["id"])))
     return {
@@ -394,21 +450,32 @@ def plan_selection(
     armath=False,
     root_dir="/",
     offline_dir="",
+    baked=None,
+    embedded_debs=None,
+    force_online=False,
 ):
-    # type: (Dict[str, object], str, Optional[Sequence[str]], Optional[Sequence[str]], bool, str, str) -> Dict[str, object]
-    """Compute a strictly ordered Layer 0 -> Layer 1 -> Layer 2 install plan with honest Layer 0 warnings."""
+    # type: (Dict[str, object], str, Optional[Sequence[str]], Optional[Sequence[str]], bool, str, str, Optional[Dict[str, object]], Optional[Dict[str, Dict[str, object]]], bool) -> Dict[str, object]
+    """Compute a strictly ordered Layer 0 -> Layer 1 -> Layer 2 install plan with provenance diff & Layer 0 warnings."""
     apps_by_id = catalog["apps_by_id"]  # type: ignore
     presets = catalog["presets"]  # type: ignore
+    baked_dict = baked if isinstance(baked, dict) else {}
+    used_baked = False
 
-    chosen_preset = "armath" if armath else (preset or "").strip().lower()
+    explicit_preset = "armath" if armath else (preset or "").strip().lower()
     if apps:
         raw_ids = [str(a).strip().lower() for a in apps if str(a).strip()]
-    elif chosen_preset:
-        if chosen_preset not in presets:
-            raise ValueError("Unknown preset '{}'. Available presets: {}".format(chosen_preset, ", ".join(sorted(presets.keys()))))
-        raw_ids = list(presets[chosen_preset]["apps"])
+        base_preset = explicit_preset or str(baked_dict.get("base_preset") or "default")
+    elif explicit_preset:
+        if explicit_preset not in presets:
+            raise ValueError("Unknown preset '{}'. Available presets: {}".format(explicit_preset, ", ".join(sorted(presets.keys()))))
+        raw_ids = list(presets[explicit_preset]["apps"])
+        base_preset = explicit_preset
+    elif baked_dict.get("crafted") and baked_dict.get("selected_apps"):
+        raw_ids = [str(a).strip().lower() for a in baked_dict["selected_apps"]]  # type: ignore
+        base_preset = str(baked_dict.get("base_preset") or "default")
+        used_baked = True
     else:
-        chosen_preset = "default"
+        base_preset = "default"
         raw_ids = list(presets["default"]["apps"])
 
     skip_set = {str(s).strip().lower() for s in (skip or ()) if str(s).strip()}
@@ -439,33 +506,50 @@ def plan_selection(
             w = str(app.get("uncheck_warning") or "Layer 0 foundation tool `{}` is unchecked.".format(aid))
             warnings.append(w)
 
+    edebs = embedded_debs if (isinstance(embedded_debs, dict) and embedded_debs and not force_online) else {}
+    if offline_dir and not force_online:
+        mode = "offline"
+    elif edebs:
+        mode = "embedded-offline"
+    else:
+        mode = "online"
+
     steps = []  # type: List[Dict[str, object]]
     missing_offline = []  # type: List[str]
     for app in ordered_apps:
         aid = str(app["id"])
-        deb_path = find_offline_deb_for_app(app, offline_dir=offline_dir)
-        if offline_dir and not deb_path:
+        pkg = str(app["package"])
+        deb_path = find_offline_deb_for_app(app, offline_dir=offline_dir) if mode == "offline" else ""
+        has_embedded = pkg in edebs
+        if mode == "offline" and not deb_path:
+            missing_offline.append(aid)
+        elif mode == "embedded-offline" and not has_embedded:
             missing_offline.append(aid)
         steps.append(
             {
                 "id": aid,
-                "package": str(app["package"]),
+                "package": pkg,
                 "name": str(app["name"]),
                 "layer": int(app["layer"]),
                 "layer_label": LAYERS.get(int(app["layer"]), "Optional"),
                 "already_installed": bool(installed_map[aid]["installed"]),
                 "installed_version": str(installed_map[aid]["version"]),
                 "offline_deb": deb_path,
+                "embedded_deb": bool(has_embedded and mode == "embedded-offline"),
+                "embedded_filename": str(edebs[pkg].get("filename", "")) if has_embedded else "",
                 "bootstrap_cmd": list(app.get("bootstrap_cmd", [])),
             }
         )
 
+    provenance = compute_preset_diff(catalog, base_preset, [s["id"] for s in steps])
     return {
         "ok": True,
-        "preset": chosen_preset or "custom",
+        "preset": base_preset,
+        "used_baked_defaults": used_baked,
+        "provenance": provenance,
         "pack_name": str(catalog.get("pack_name", "")),
         "repo_url": str(catalog.get("repo_url", DEFAULT_REPO_URL)),
-        "mode": "offline" if offline_dir else "online",
+        "mode": mode,
         "offline_dir": os.path.abspath(offline_dir) if offline_dir else "",
         "selected": [s["id"] for s in steps],
         "steps": steps,
