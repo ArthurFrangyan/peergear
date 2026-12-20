@@ -1,0 +1,79 @@
+name: Publish Signed PeerGear APT Repository to GitHub Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Public GitHub Pages APT repository URL"
+        required: false
+        default: "https://arthurfrangyan.github.io/peergear"
+  push:
+    branches: ["main"]
+    paths:
+      - "packages/*.deb"
+      - "VERSION"
+      - ".github/workflows/publish-apt-repo.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout peergear
+        uses: actions/checkout@v4
+
+      - name: Build peergear own .deb package
+        run: |
+          python3 -B scripts/build.py
+          mkdir -p staging-debs
+          cp dist/v*/peergear_*_all.deb staging-debs/
+          if [ -d packages ]; then
+            cp packages/*.deb staging-debs/ 2>/dev/null || true
+          fi
+
+      - name: Import GPG signing key (optional — configure secrets for production signing)
+        id: gpg
+        env:
+          PEERGEAR_GPG_PRIVATE_KEY: ${{ secrets.PEERGEAR_GPG_PRIVATE_KEY }}
+          PEERGEAR_GPG_KEY_ID: ${{ secrets.PEERGEAR_GPG_KEY_ID }}
+        run: |
+          if [ -n "${PEERGEAR_GPG_PRIVATE_KEY:-}" ] && [ -n "${PEERGEAR_GPG_KEY_ID:-}" ]; then
+            printf "%s\n" "$PEERGEAR_GPG_PRIVATE_KEY" | gpg --batch --import
+            echo "key_id=${PEERGEAR_GPG_KEY_ID}" >> "$GITHUB_OUTPUT"
+          else
+            echo "key_id=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate Debian/Ubuntu HTTPS APT repository
+        run: |
+          ARGS="--out _site --repo-url ${{ inputs.repo_url || 'https://arthurfrangyan.github.io/peergear' }}"
+          for f in staging-debs/*.deb; do
+            ARGS="$ARGS --deb $f"
+          done
+          if [ -n "${{ steps.gpg.outputs.key_id }}" ]; then
+            ARGS="$ARGS --gpg-key ${{ steps.gpg.outputs.key_id }}"
+          fi
+          python3 -B peergear repo build $ARGS
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
