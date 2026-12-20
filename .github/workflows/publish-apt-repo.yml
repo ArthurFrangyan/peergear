@@ -42,6 +42,23 @@ jobs:
             cp packages/*.deb staging-debs/ 2>/dev/null || true
           fi
 
+      - name: Fetch latest .deb releases from sibling suite repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for repo in \
+            ArthurFrangyan/https-time-sync \
+            ArthurFrangyan/apt-repo-guard \
+            ArthurFrangyan/remote-browser \
+            ArthurFrangyan/sharewifi \
+            ArthurFrangyan/peergrid \
+            ArthurFrangyan/routermate; do
+            echo "Fetching latest .deb from ${repo}..."
+            gh release download --repo "${repo}" --pattern "*.deb" --dir staging-debs --clobber || \
+              echo "WARNING: No .deb release asset found yet for ${repo}"
+          done
+          ls -lh staging-debs/
+
       - name: Import GPG signing key (optional — configure secrets for production signing)
         id: gpg
         env:
@@ -57,14 +74,18 @@ jobs:
 
       - name: Generate Debian/Ubuntu HTTPS APT repository
         run: |
-          ARGS="--out _site --repo-url ${{ inputs.repo_url || 'https://arthurfrangyan.github.io/peergear' }}"
+          REPO_URL="${{ inputs.repo_url }}"
+          if [ -z "${REPO_URL}" ]; then
+            REPO_URL="https://arthurfrangyan.github.io/peergear"
+          fi
+          ARGS=(--out _site --repo-url "${REPO_URL}")
           for f in staging-debs/*.deb; do
-            ARGS="$ARGS --deb $f"
+            ARGS+=(--deb "$f")
           done
           if [ -n "${{ steps.gpg.outputs.key_id }}" ]; then
-            ARGS="$ARGS --gpg-key ${{ steps.gpg.outputs.key_id }}"
+            ARGS+=(--gpg-key "${{ steps.gpg.outputs.key_id }}")
           fi
-          python3 -B peergear repo build $ARGS
+          python3 -B peergear repo build "${ARGS[@]}"
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
